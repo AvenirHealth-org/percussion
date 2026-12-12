@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 import scipy.integrate as integrate
+import scipy.optimize as optimize
 import scipy.stats as stats
 
 ## TODO: more indicative variable names than "W", "V", etc.
@@ -98,7 +99,9 @@ class ancprev:
         anc_data_used = self.anc_data[self.anc_data['UseDataInFit']] # drop unused observations
         anc_site_data = anc_data_used[anc_data_used['Site'] != 'Census']
 
-        anc_site_data.loc[:,'Type'] = anc_site_data['Type'].map(dict(SS=0, RT=1))
+        # Replace the Type column rather than writing into it: under pandas 3, Type has a
+        # string dtype that rejects the integer codes.
+        anc_site_data = anc_site_data.assign(Type=anc_site_data['Type'].map(dict(SS=0, RT=1)))
 
         # split anc_data_used into a list with one dataframe per site. sort=False preserves the site ordering
         # in the input CSV. Note that reordering sites in the input file can change the calculated likelihood
@@ -162,19 +165,65 @@ class ancprev:
     def __posterior_prevalence(self, num_hivpos, num_ascertained):
         return (num_hivpos + self.beta_mean) / (num_ascertained + self.beta_size)
     
-    def __dmvnorm(self, d, v, s2):
-        inv_sigma = np.diag(v) - (s2 / (1.0 + s2 * sum(v))) * np.outer(v, v)
-        cov = stats.Covariance.from_precision(inv_sigma)
-        return stats.multivariate_normal.logpdf(d, cov=cov)
+    def __site_statistics(self, dlst, vlst):
+        """ Per-site sufficient statistics for the closed-form site density
 
-    def __site_integrand(self, s2, dlst, vlst):
-        term1 = sum([self.__dmvnorm(d, v, s2) for (d, v) in zip(dlst, vlst)])
+        Residuals d at a site are multivariate normal with covariance
+        Sigma = diag(1/v) + s2 * 11', where v are the observation precisions and s2 is
+        the variance of the site random effect. With A = sum(v), B = sum(v d),
+        dbar = B / A and Q = sum(v (d - dbar)^2), the matrix determinant lemma and the
+        Sherman-Morrison formula give
+          log det Sigma   = -sum(log v) + log(1 + s2 A)
+          d' Sigma^-1 d   = Q + B^2 / (A (1 + s2 A))
+        so the density at any s2 needs only (n, sum(log v), A, B^2/A, Q).
+        """
+        n = np.array([len(d) for d in dlst], dtype=np.float64)
+        sum_log_v = np.array([np.log(v).sum() for v in vlst])
+        A = np.array([v.sum() for v in vlst])
+        B = np.array([(v * d).sum() for (d, v) in zip(dlst, vlst)])
+        Q = np.array([(v * (d - b / a)**2).sum() for (d, v, a, b) in zip(dlst, vlst, A, B)])
+        const = -0.5 * n.sum() * np.log(2.0 * np.pi) + 0.5 * sum_log_v.sum() - 0.5 * Q.sum()
+        return const, A, B**2 / A
+
+    def __site_log_density(self, s2, stats_tuple):
+        """ Sum over sites of the log density of site residuals given s2 """
+        const, A, B2_over_A = stats_tuple
+        s2A = s2 * A
+        return const - 0.5 * np.sum(np.log1p(s2A) + B2_over_A / (1.0 + s2A))
+
+    def __site_log_integrand(self, s2, stats_tuple):
+        """ Log of the integrand: site residual density times the inverse gamma prior on s2 """
+        term1 = self.__site_log_density(s2, stats_tuple)
         term2 = np.log(s2) * (-self.invgamma_shape - 1.0)
         term3 = -1.0 / (s2 * self.invgamma_rate)
-        return np.exp(term1 + term2 + term3)
+        return term1 + term2 + term3
 
     def __site_resid_likelihood(self, dlst, vlst):
-        return np.log(integrate.quad(self.__site_integrand, self.quad_lower, self.quad_upper, args=(dlst, vlst))[0])
+        """ Log of the integral of the site integrand over s2, computed on a shifted scale
+
+        With f the log integrand and M its maximum, log(integral of exp(f)) is computed as
+        M + log(integral of exp(f - M)). Integrating exp(f) directly underflows to zero
+        (a log-likelihood of -inf) when there are many observations or the fit is poor,
+        and loses accuracy whenever exp(f) is small next to quad's absolute tolerance.
+        """
+        stats_tuple = self.__site_statistics(dlst, vlst)
+        lower, upper = self.quad_lower, self.quad_upper
+
+        def log_f(s2):
+            return self.__site_log_integrand(s2, stats_tuple)
+
+        # Locate the peak of the log integrand on a log grid, then refine it
+        grid = np.geomspace(lower, upper, 200)
+        k = int(np.argmax([log_f(s2) for s2 in grid]))
+        bracket = (np.log(grid[max(k - 1, 0)]), np.log(grid[min(k + 1, grid.size - 1)]))
+        peak = optimize.minimize_scalar(lambda u: -log_f(np.exp(u)), bounds=bracket, method='bounded')
+        s2_peak = float(np.exp(peak.x))
+        shift = max(-peak.fun, log_f(grid[k]))
+
+        points = [s2_peak] if lower < s2_peak < upper else None
+        value, _ = integrate.quad(lambda s2: np.exp(log_f(s2) - shift), lower, upper,
+                                  points=points, epsabs=0.0, epsrel=1e-12, limit=200)
+        return shift + np.log(value)
 
 
 if __name__ == "__main__":
